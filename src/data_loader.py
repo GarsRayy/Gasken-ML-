@@ -386,19 +386,32 @@ def load_train_dataset(
     columns: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
     """Muat dataset latih (hari 1-90) dengan proteksi anti-leakage hari 91-97."""
+    if max_day is not None:
+        assert max_day < EVAL_START_DAY, f"max_day={max_day} tidak boleh menyentuh eval >= {EVAL_START_DAY}."
+
+    day_table = pq.read_table(path, columns=["day"])
+    if day_table.num_rows > 0:
+        max_file_day = int(pc.max(day_table["day"]).as_py())
+        assert max_file_day < EVAL_START_DAY, (
+            f"Data bocor ke test final! Ditemukan day={max_file_day} >= {EVAL_START_DAY}."
+        )
+
     read_cols = list(columns) if columns is not None else None
     if read_cols is not None:
         for req in ("day", "series_id"):
             if req not in read_cols:
                 read_cols.append(req)
-    df = pd.read_parquet(path, columns=read_cols)
-    assert_no_eval_leak(df, day_col="day")
-    if sample_ids_path is not None:
-        ids = pd.read_parquet(sample_ids_path)["series_id"]
-        df = df.loc[df["series_id"].isin(ids)].copy()
+
+    filters = []
     if max_day is not None:
-        assert max_day < EVAL_START_DAY, f"max_day={max_day} tidak boleh menyentuh eval >= {EVAL_START_DAY}."
-        df = df.loc[df["day"] <= max_day].copy()
+        filters.append(("day", "<=", int(max_day)))
+    if sample_ids_path is not None:
+        ids = pd.read_parquet(sample_ids_path)["series_id"].tolist()
+        filters.append(("series_id", "in", ids))
+
+    table = pq.read_table(path, columns=read_cols, filters=filters or None)
+    df = table.to_pandas()
+    assert_no_eval_leak(df, day_col="day")
     return df.reset_index(drop=True)
 
 
