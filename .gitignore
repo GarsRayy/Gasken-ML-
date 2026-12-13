@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment & OS
+.env
+.DS_Store
+Thumbs.db
+
+# Data & Heavy Model Artifacts (share via Google Drive / HuggingFace / local sync)
+data/*
+!data/.gitkeep
+artifacts/*
+!artifacts/.gitkeep
+*.parquet
+*.csv
+*.joblib
+*.pkl
+*.bin
+*.h5

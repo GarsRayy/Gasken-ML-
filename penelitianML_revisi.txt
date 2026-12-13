@@ -1,0 +1,429 @@
+# Blueprint v4.3 (Algoritma sesuai modul IF25-31020 Mgg4, 11 Des 2026)
+# Censoring-Aware Inventory & Demand Planner
+
+Dokumen ini menggantikan v2.0 dan v3.0. Jika ada perbedaan, v4.3 yang berlaku.
+
+ALGORITMA (dari modul Supervised Learning untuk Regression Task)
+1. Ridge Regression: regresi linier multivariat (LSE) + regularisasi L2.
+2. XGBoost: ensemble pohon dengan boosting.
+3. Random Forest: ensemble pohon dengan bagging.
+LightGBM, CatBoost, dan loss Tweedie/Tobit tidak lagi menjadi model utama.
+
+HASIL VERIFIKASI (dataset card, repo commit 8af694a, arXiv 2505.16319v6)
+- Terkonfirmasi: hours_stock_status 1 = stok habis; stock_hour6_22_cnt =
+  jumlah status pada indeks 6 s.d. 21 (dicek pada beberapa baris pratinjau).
+- Ada jam berstatus habis yang tetap mencatat penjualan (stockout sebagian jam).
+- Jumlah SKU: dataset card menulis 865, paper menulis 863. Hitung sendiri.
+- discount mencapai 1.09 di dataset (di atas 1.0). Periksa sebelum dipakai.
+- Pipeline resmi melatih imputer pada seluruh 90 hari sekaligus. Hasilnya
+  (demand.parquet) JANGAN dipakai untuk validasi di dalam 90 hari.
+- Baseline TFT dan SSA memakai cuaca dan diskon aktual pada minggu uji.
+- Skrip TFT mengevaluasi checkpoint terakhir (5 epoch tetap), tanpa validasi
+  terpisah. DLinear memakai early stopping pada loss latih.
+
+============================================================
+## 0. DAFTAR KOREKSI
+============================================================
+
+A. DATA LEAKAGE DAN EVALUASI SEMU
+1. Target uji bisa berasal dari hasil imputasi Tahap 1 (evaluasi sirkular).
+   -> Skor utama hanya memakai penjualan asli pada hari tanpa stockout.
+2. Imputer, pseudo-label, capping P99, encoding, dan statistik SKU belum dibatasi waktu.
+   -> Semua di-fit ulang di setiap fold, hanya dengan data <= cutoff.
+3. Aturan split belum mengatur tanggal target multi-horizon.
+   -> Baris latih sah hanya jika tanggal TARGET <= cutoff.
+4. Cuaca aktual masa depan dipakai seolah sudah diketahui.
+   -> Model utama tanpa cuaca masa depan, kecuali tersedia arsip prakiraan.
+5. Hyperparameter, seleksi champion, kalibrasi, dan uji akhir belum dipisah.
+   -> Tuning, seleksi, kalibrasi, dan test dipisah (Bagian 3).
+6. Fitur stockout kategori dapat memuat status SKU itu sendiri.
+   -> Leave-one-out di Tahap 1; hanya nilai <= origin di Tahap 2.
+
+B. KESALAHAN LOGIKA ATAU STATISTIK
+7. Dataset mencatat status "out-of-stock", sedangkan blueprint memakai s_t = 1 untuk TERSEDIA.
+   -> s_t = 1 - hours_stock_status, diverifikasi dengan assert.
+8. Loss satu arah bukan likelihood Tobit. Saat y = 0 dan stok habis, loss itu hampir tidak memberi informasi.
+   -> Model utama memakai masked regression (Bagian 2).
+9. shift(7) untuk semua horizon aman, tetapi membuang informasi sah.
+   -> Fitur dijangkarkan pada forecast origin.
+10. Prediksi MSE adalah mean, bukan median atau batas risiko.
+    -> Interval P15/P50/P85 dibentuk dari residual (Bagian 4).
+11. Penjumlahan P85 harian bukan P85 total lead time.
+    -> Permintaan kumulatif selama lead time dimodelkan langsung.
+12. p-value < 0.05 sangat mudah tercapai pada puluhan ribu deret yang saling berkorelasi.
+    -> Pakai ukuran efek dan block bootstrap.
+13. Penjualan dataset sudah dinormalisasi, tanpa harga dan biaya.
+    -> Dampak Rupiah hanya berupa simulasi skenario.
+
+============================================================
+## RUMUSAN MASALAH DAN RANCANGAN EKSPERIMEN
+============================================================
+
+RQ1: Algoritma mana (Ridge, XGBoost, Random Forest) yang paling akurat memulihkan
+     permintaan pada stockout buatan?
+RQ2: Apakah pemulihan menurunkan error forecast 7 hari dibanding data mentah?
+Kriteria berhasil: RMSE two-stage lebih rendah daripada data mentah pada
+algoritma yang sama, dengan CI 95% selisih tidak melewati nol. Jika tidak,
+laporkan sebagai hasil negatif.
+Penilaian RQ2 dilakukan pada test final. Kriteria ini konservatif, karena hari
+bersih cenderung berpermintaan rendah.
+
+| Variabel (modul)  | Isi                                              |
+|-------------------|--------------------------------------------------|
+| Respon            | RMSE, MAE, WAPE, WPE, R2, PICP                   |
+| Kontrol/faktor    | algoritma, hyperparameter, ada/tidaknya recovery |
+| Dijaga tetap      | split, sampel deret, seed, sumber fitur          |
+
+WPE = sum(prediksi - aktual) / sum(aktual).
+
+============================================================
+## 1. DATA DAN DEFINISI
+============================================================
+
+- Dataset: FreshRetailNet-50K (CC-BY-4.0). 50.000 deret toko-produk, 898 toko,
+  863 SKU (paper; dataset card: 865). Split resmi: train (90 hari) dan eval (7 hari).
+- Penjualan (sale_amount, hours_sale) sudah dinormalisasi global.
+- Status stok: s_t = 1 - hours_stock_status[t] (1 = tersedia, 0 = habis).
+  Wajib dicek: sum(hours_stock_status[6:22]) == stock_hour6_22_cnt.
+  Jika assert gagal, periksa arti kode dan indeks jam sebelum lanjut.
+- Permintaan harian mengikuti pipeline resmi: total 24 jam (sale_amount); hanya
+  jam 06-22 (indeks 6 s.d. 21) yang direkonstruksi.
+- "Hari bersih" = stock_hour6_22_cnt == 0.
+- MOQ, lead time, in-transit, harga, margin: input pengguna, bukan fitur dataset.
+- Keterbatasan: stockout di luar jam 06-22 tidak direkonstruksi.
+
+EDA (hanya data <= hari 69):
+- Scatter plot lag/rolling vs target, koefisien korelasi r, dan heatmap.
+- r hanya mengukur relasi linier; r mendekati 0 bukan alasan membuang fitur
+  untuk XGBoost/Random Forest.
+- Cek multikolinearitas antar lag (alasan memakai Ridge).
+- Setelah fit: plot residual (pola, varians tidak konstan, ekor). Asumsi error
+  normal kemungkinan tidak terpenuhi karena banyak nol; jangan membuat klaim
+  inferensi koefisien.
+
+============================================================
+## 2. TAHAP 1: PEMULIHAN PERMINTAAN (PER JAM)
+============================================================
+
+Metode: masked regression. Latih hanya pada jam s_t = 1 (loss MSE), lalu
+prediksi jam s_t = 0.
+Kandidat: Ridge, XGBoost, Random Forest. Dipilih lewat synthetic censoring.
+Ablation opsional (di luar modul): loss satu arah pada XGBoost.
+Keterbatasan: jam tersedia bukan sampel acak (MNAR), sehingga masked regression
+bisa tetap bias. Ukur WPE pada synthetic censoring.
+
+Fitur Tahap 1:
+- Boleh: jam, hari, libur, diskon, activity, cuaca hari itu (retrospektif),
+  kategori, rasio stockout kategori (leave-one-out), lag/rolling hari sebelumnya.
+- DILARANG: sale_amount hari yang sama (berisi jumlah jam target), serta agregat
+  apa pun yang memuat jam yang sedang diprediksi.
+
+Urutan pemilihan:
+1. Tahap 1: pilih algoritma pemulihan lewat synthetic censoring (data <= hari 69).
+2. Tahap 2: dengan hasil pemulihan itu, bandingkan ketiga algoritma forecast.
+Catatan: pilihan Tahap 1 memakai data s.d. hari 69, sehingga skor Fold 1-3
+sedikit optimistis. Jendela seleksi dan test tetap bersih.
+Hari yang di-mask untuk validasi diambil per blok dari dalam window dan TIDAK
+dipakai saat fit imputer.
+
+Rekonstruksi:
+- Jam tersedia: d = y.
+- Jam habis: d = max(y, min(d_hat, cap)).
+- cap = P99 jam tersedia, dari data <= cutoff. SKU dengan sampel sedikit memakai
+  cap kategori. Level persentil ikut diuji.
+
+Pseudo-labeling:
+- 0, 1, atau 2 putaran diuji sebagai hyperparameter. Berhenti jika tidak membaik.
+- Cross-fitting per blok hari DI DALAM window latih, agar baris tidak diimputasi
+  oleh model yang dilatih dengan baris itu sendiri.
+- Imputasi hari t tidak boleh dipakai sebagai fitur untuk origin < t.
+- Untuk origin T, semua nilai pulihan <= T hanya boleh memakai model yang
+  di-fit dengan data <= cutoff fold.
+
+Substitusi:
+- Rasio stockout kategori per toko dan jam, TANPA SKU itu sendiri.
+- Nilai jam yang sama sah untuk imputasi retrospektif, tidak sah untuk forecasting.
+
+Synthetic censoring:
+- Ground truth: hari bersih dari semua deret (bukan hanya deret yang tidak pernah
+  stockout, karena subset itu tidak representatif).
+- Pola: jam mulai dan durasi stockout disampel dari distribusi empiris data latih,
+  bersyarat pada kategori, hari, dan diskon.
+- Nilai yang di-mask harus hilang dari SEMUA turunan: y, lag, rolling, agregat
+  harian, dan encoding.
+- Mask validasi dibuat sekali dengan seed tetap dan sama untuk semua kandidat.
+- Keterbatasan: simulasi tidak membuktikan akurasi pada MNAR asli yang
+  dipengaruhi faktor tak teramati.
+
+============================================================
+## 3. PROTOKOL SPLIT WAKTU
+============================================================
+
+Hari 1-90 = split train resmi (2024-03-28 s.d. 2024-06-25); hari 91-97 = split
+eval resmi.
+
+| Jendela    | Fit (target <= hari) | Dinilai pada | Fungsi                       |
+|------------|----------------------|--------------|------------------------------|
+| Fold 1     | 39                   | 40-49        | Tuning                       |
+| Fold 2     | 49                   | 50-59        | Tuning                       |
+| Fold 3     | 59                   | 60-69        | Tuning                       |
+| Seleksi    | 69                   | 70-79        | Pilih champion               |
+| Kalibrasi  | 79                   | 80-90        | Koreksi interval (conformal) |
+| Test final | model <= 79          | 91-97        | Dibuka SATU kali             |
+
+Origin bergulir harian: dari hari sebelum jendela sampai origin terakhir yang
+7 targetnya masih di dalam jendela (4 origin; kalibrasi 5 origin).
+Pada test final, origin = hari 90, bobot model tetap dari fit <= 79.
+Lag/rolling utama maksimal 14 hari karena riwayat Fold 1 pendek.
+
+Aturan:
+- Baris latih: (series, origin, horizon) dengan origin + horizon <= batas fit.
+- EDA yang memengaruhi desain hanya memakai data sampai hari 69.
+- Setelah test dibuka, tidak ada perubahan model. Jika ada, laporkan hasilnya
+  sebagai eksploratori.
+- Keterbatasan: lag pulihan pada baris latih lama memakai imputer yang di-fit
+  dengan data sesudah origin baris itu (tetap <= cutoff fold).
+- Keterbatasan: data hanya sekitar 3 bulan dan test satu minggu. Tidak boleh
+  mengklaim generalisasi musiman.
+
+============================================================
+## 4. TAHAP 2: FORECASTING 7 HARI
+============================================================
+
+Fitur dijangkarkan pada origin T, target T+h (h = 1..7):
+- Historis: lag dan rolling dari data <= T (shift dulu, baru rolling).
+- Boleh memakai T+h: hari, libur, rencana diskon dan promo yang memang sudah
+  ditetapkan pada T. Jika diskon merupakan markdown reaktif, jangan dipakai.
+- Cuaca T+h: hanya arsip prakiraan yang terbit <= T. Jika tidak ada, model utama
+  tanpa cuaca masa depan. Skenario cuaca aktual dilaporkan terpisah dengan label
+  "perfect foresight".
+- Dilarang: status stok atau penjualan hari target.
+- Encoding dan statistik perilaku (cold-start): dihitung dari data <= T.
+
+PERSIAPAN DATA (di-fit hanya pada window latih)
+| Langkah        | Ridge             | XGBoost            | Random Forest     |
+|----------------|-------------------|--------------------|-------------------|
+| Scaling numerik| StandardScaler    | tidak perlu        | tidak perlu       |
+| Kategori       | one-hot / encoding| enable_categorical | encoding          |
+| Missing value  | imputasi + flag   | ditangani model    | imputasi + flag   |
+| Target         | log1p diuji       | log1p diuji        | log1p diuji       |
+- ID toko/produk tidak boleh dipakai sebagai angka biasa.
+- Jika memakai log1p, balikkan hasilnya dan periksa WPE (cenderung bias ke bawah).
+
+Target:
+- Latih: permintaan harian pulihan (data mentah untuk pembanding).
+- Nilai: penjualan asli pada hari bersih.
+
+Model:
+- Satu model global per algoritma dengan fitur horizon_day (1..7).
+- Loss utama: MSE (LSE).
+- Model terpisah untuk permintaan kumulatif selama lead time.
+
+Post-processing (urutan tetap):
+1. Interval conformal dari residual jendela kalibrasi:
+   r = (y - y_hat) / sqrt(y_hat + c), dengan c konstanta kecil tetap,
+   y_hat >= 0. Ambil quantile r (0.15, 0.50, 0.85) per kelompok volume, lalu
+   P_a = y_hat + q_a * sqrt(y_hat + c).
+2. Potong nilai negatif ke 0.
+3. Order = quantile kumulatif - on_hand - in_transit, minimum 0, lalu dibulatkan
+   ke pack-size/MOQ.
+- Rasio kritis newsvendor: Cu / (Cu + Co). Hitung quantile r pada nilai rasio itu.
+- Kelompok volume ditentukan dari window latih.
+- BIAS KALIBRASI: residual hanya tersedia pada hari bersih, padahal hari ramai
+  lebih sering stockout. P85 bisa terlalu rendah. Laporkan juga versi kalibrasi
+  pada permintaan pulihan sebagai analisis sensitivitas.
+- Evaluasi kumulatif lead time hanya sah pada rentang yang semua harinya bersih
+  (subset kecil dan bias). Perlakukan hasil order sebagai simulasi.
+- Data deret waktu tidak menjamin exchangeability, sehingga cakupan conformal
+  tidak dijamin. Laporkan PICP aktual.
+
+============================================================
+## 5. HYPERPARAMETER DAN PENCEGAHAN OVERFITTING
+============================================================
+
+Keadilan antar algoritma (Ridge, XGBoost, Random Forest):
+- Fold, sampel, dan metrik sama; fitur berasal dari sumber yang sama.
+- Anggaran waktu tuning setara dan dicatat (maksimum 50 trial per algoritma).
+- Seed tetap saat tuning; XGBoost dan Random Forest finalis diulang dengan 3-5 seed.
+- Semua trial disimpan dan dilaporkan.
+
+Ruang pencarian awal:
+| Ridge            | Rentang                      |
+|------------------|------------------------------|
+| alpha            | 0.001 - 1000 (log)           |
+| fitur polinomial | derajat 1 atau 2 (lag utama) |
+
+| XGBoost                       | Rentang             |
+|-------------------------------|---------------------|
+| learning_rate                 | 0.01 - 0.1 (log)    |
+| max_depth                     | 3 - 10              |
+| min_child_weight              | 1 - 100 (log)       |
+| subsample, colsample_bytree   | 0.6 - 1.0           |
+| reg_alpha, reg_lambda         | 0.001 - 10 (log)    |
+
+| Random Forest        | Rentang                 |
+|----------------------|-------------------------|
+| n_estimators         | 100 - 500               |
+| max_depth            | 8 - 24                  |
+| min_samples_leaf     | 5 - 200 (log)           |
+| max_features         | 0.3 - 1.0               |
+| max_samples          | 0.1 - 0.7               |
+
+Random Forest boros memori pada jutaan baris: batasi max_depth dan max_samples.
+
+Early stopping (hanya XGBoost):
+- Pakai 7 hari terakhir DI DALAM window latih, bukan jendela yang diberi skor.
+- Setelah jumlah iterasi didapat, refit sampai batas fit dengan jumlah itu.
+- Maksimum 5000 iterasi, patience 100.
+- Random Forest tidak memakai early stopping. Skor out-of-bag jangan dipakai
+  untuk tuning, karena sampelnya acak, bukan berurutan waktu.
+- Jangan pakai train_test_split acak untuk data ini.
+
+Fungsi tujuan tuning:
+- Forecast: rata-rata RMSE pada hari bersih di 3 fold. RMSE dipilih karena
+  sejalan dengan loss MSE (keduanya mengarah ke mean). WAPE mengarah ke median,
+  sehingga pada data banyak nol bisa memihak prediksi yang terlalu rendah.
+- Tahap 1: RMSE synthetic censoring, syarat |WPE| <= 3%.
+
+Pemilihan trial:
+- Dari trial yang selisihnya dalam 1 standard error dari terbaik, pilih model
+  paling sederhana. Dengan 3 fold, SE ini kasar.
+- Pantau selisih skor train vs validasi dan variasi antar fold.
+- Feature selection mengikuti fold yang sama. SHAP dari test tidak boleh dipakai
+  untuk memilih fitur.
+
+============================================================
+## 6. SELEKSI CHAMPION (JENDELA 70-79)
+============================================================
+
+1. Metrik utama: RMSE. WAPE dilaporkan untuk perbandingan dengan paper.
+2. WPE dilaporkan, tetapi bukan syarat gugur di Tahap 2: hari bersih cenderung
+   berpermintaan rendah, sehingga model yang memulihkan permintaan bisa tampak
+   terlalu tinggi. Interval (pinball, PICP) dinilai di test final, karena
+   kalibrasi baru dilakukan setelah seleksi.
+3. Ketidakpastian: bootstrap berpasangan, di-cluster per toko, dicek ulang per
+   blok tanggal. Laporkan selisih RMSE dan CI 95%.
+4. Jika selisih RMSE relatif < 0.5%, pilih yang latensinya paling rendah.
+5. Wilcoxon hanya pelengkap, dengan koreksi Holm untuk banyak perbandingan.
+
+============================================================
+## 7. EVALUASI DAN ABLATION
+============================================================
+
+Pembanding:
+1. Moving Average 7 hari.
+2. Seasonal Naive (hari yang sama minggu lalu).
+3. Ridge, XGBoost, Random Forest pada data mentah.
+4. Ketiganya pada data mentah, hanya hari bersih untuk target latih.
+5. Two-stage tanpa pseudo-labeling.
+6. Two-stage penuh.
+7. Two-stage tanpa fitur substitusi.
+8. SSA dari repo resmi (baseline statistik yang kuat di paper). Skrip aslinya
+   memakai cuaca aktual; buang fitur itu atau beri label perfect foresight.
+9. Simple linear regression (satu fitur: rata-rata 7 hari terakhir).
+Semua kandidat mendapat anggaran tuning setara.
+
+Perbandingan dengan paper:
+- Skrip resmi menghitung WAPE/WPE per hari lalu merata-ratakannya, hanya pada
+  baris stock_hour6_22_cnt == 0. Laporkan versi itu DAN versi gabungan (pooled).
+- Angka paper memakai cuaca aktual; bandingkan langsung hanya dengan skenario
+  "perfect foresight".
+- TFT overall di paper: WAPE 31.75% (mentah) vs 29.02% (pemulihan TimesNet).
+  Pada kelompok low sale, data mentah (37.04%) lebih baik daripada TimesNet
+  (37.33%). Pemulihan tidak otomatis membantu semua kelompok.
+- Kutip versi paper (v6): sebagian angka WPE pemulihan berbeda dari v1.
+
+Metrik dari modul:
+- MSE, RMSE, MAE: dilaporkan untuk semua model.
+- MAPE: hanya pada baris y > 0 (nilai nol membuat MAPE meledak).
+- R2 = 1 - SSE/SST. Pada data uji nilainya bisa negatif, artinya model lebih
+  buruk daripada menebak rata-rata.
+
+Evaluasi:
+- Utama: penjualan asli pada hari bersih (WAPE, WPE, pinball, PICP; nominal
+  interval P15-P85 = 70%).
+- Hari bersih cenderung berpermintaan lebih rendah (bias seleksi). Laporkan per
+  kelompok volume, kategori, horizon, dan tingkat stockout historis.
+- Pemulihan: synthetic censoring.
+- Dilarang menilai model terhadap label pseudo sebagai bukti utama.
+- Dampak finansial: satuan relatif, atau Rupiah dengan asumsi harga/biaya yang
+  dinyatakan eksplisit plus analisis sensitivitas.
+
+============================================================
+## 8. TES KEBOCORAN OTOMATIS (WAJIB LULUS)
+============================================================
+
+def test_no_future_leak(raw, cutoff, build_features, future_known_cols):
+    # build_features harus mencakup fit imputer, encoder, cap, dan agregasi,
+    # serta mengembalikan fitur untuk origin = cutoff (tanpa kolom target).
+    altered = raw.copy()
+    future = altered["day"] > cutoff
+    cols = [c for c in altered.columns
+            if c not in {"series_id", "day", *future_known_cols}]
+    for c in cols:   # hapus semua yang seharusnya belum diketahui
+        altered[c] = altered[c].mask(future)
+    pd.testing.assert_frame_equal(
+        build_features(raw, cutoff), build_features(altered, cutoff),
+        check_dtype=False)
+
+Tes tambahan:
+- assert max(target_day latih) <= batas fit.
+- assert hari 91-97 tidak pernah dimuat oleh skrip tuning (simpan di file terpisah).
+- Gunakan seed dan mode deterministik agar perbandingan tidak gagal karena acak.
+
+============================================================
+## 9. IMPLEMENTASI WEB
+============================================================
+
+- Backend FastAPI + model champion (scikit-learn / XGBoost).
+- Penjelasan: koefisien (Ridge) atau SHAP (XGBoost, Random Forest). Simpan scaler dan
+  encoder bersama model.
+- Unggahan per jam: pipeline dua tahap.
+- Unggahan harian: model tersensor harian TERSENDIRI, divalidasi dengan
+  mengagregasi data per jam. stok_akhir == 0 hanya indikasi; jam habisnya tidak
+  diketahui.
+- Fine-tuning toko pengguna: wajib holdout waktu; pakai model lokal hanya jika
+  lebih baik dari model global pada holdout itu.
+- What-If dan penjelasan model menggambarkan prediksi model, BUKAN efek kausal diskon/cuaca.
+- Frontend: Streamlit untuk MVP; audit permintaan hilang (berlabel estimasi),
+  slider risiko, what-if, ekspor Purchase Order.
+
+============================================================
+## 10. URUTAN EKSEKUSI
+============================================================
+
+1. Muat data, verifikasi encoding stok, kunci hari 91-97.
+2. Bangun split dan tes kebocoran.
+3. Baseline.
+4. Synthetic censoring dan Tahap 1.
+5. Tahap 2 dan tuning.
+6. Seleksi champion, kalibrasi, satu kali test final.
+7. Web.
+
+Penutup laporan: analisis hasil per RQ, kesimpulan, rekomendasi, keterbatasan.
+
+Catatan komputasi: baris latih = deret x origin x 7 horizon, terlalu besar untuk
+Random Forest pada data penuh. Jika hasil akhir memakai sampel, sebutkan
+ukurannya dan jangan bandingkan langsung dengan angka paper.
+Data per jam sangat besar untuk Colab. Kembangkan dengan
+sampel deret terstratifikasi (dipilih dari data <= hari 39), tetapi hitung fitur
+kategori dari seluruh SKU toko terkait.
+
+============================================================
+## REFERENSI
+============================================================
+
+1. Wang, Y. dkk. (2025). FreshRetailNet-50K: A Stockout-Annotated Censored Demand
+   Dataset for Latent Demand Recovery and Forecasting in Fresh Retail. arXiv:2505.16319v6.
+2. https://huggingface.co/datasets/Dingdong-Inc/FreshRetailNet-50K (CC-BY-4.0).
+3. https://github.com/Dingdong-Inc/frn-50k-baseline
+4. Chapman dkk. (2000). CRISP-DM 1.0.
+5. Tobin (1958). Econometrica, 26(1), 24-36.
+6. Vovk, Gammerman & Shafer (2005). Algorithmic Learning in a Random World.
+7. Koenker & Bassett (1978). Econometrica, 46(1), 33-50.
+8. Arrow, Harris & Marschak (1951). Econometrica, 19(3), 250-272.
+9. Lundberg & Lee (2017). NeurIPS 30.
+10. Modul IF25-31020 Pembelajaran Mesin, Mgg4, Teknik Informatika ITERA (2025).
+11. Chen & Guestrin (2016). XGBoost: A Scalable Tree Boosting System. KDD.
+12. Hoerl & Kennard (1970). Ridge Regression. Technometrics, 12(1), 55-67.
+13. Breiman (2001). Random Forests. Machine Learning, 45(1), 5-32.
