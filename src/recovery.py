@@ -16,8 +16,6 @@ from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
-from xgboost import XGBRegressor
-
 from src.config import RECONSTRUCTION_HOURS, SEED, STAGE1_MAX_WPE_ABS
 from src.data_loader import compute_stock_availability, extract_hourly_matrix
 from src.metrics import mae, rmse, wpe
@@ -513,6 +511,8 @@ def _build_stage1_estimator(algo: str, seed: int = SEED, n_train: int = 100000) 
         )
 
     if algo == "xgboost":
+        from xgboost import XGBRegressor
+
         return XGBRegressor(
             n_estimators=350,
             learning_rate=0.06,
