@@ -131,4 +131,135 @@ class Stage2Model:
         prediction = np.asarray(self.model.predict(X), dtype=float)
         if self.use_log1p:
             prediction = np.expm1(np.clip(prediction, -30, 30))
-        return np.clip(prediction, 0, None)
+        return np.clip(prediction, 0, None)
+
+
+def _search_space(algorithm, seed, count):
+    rng = np.random.default_rng(seed)
+    for i in range(count):
+        if algorithm == "ridge":
+            yield {"alpha": float(np.exp(rng.uniform(np.log(.001), np.log(1000))))}
+        elif algorithm == "random_forest":
+            yield {"n_estimators": int(rng.integers(100, 501)),
+                   "max_depth": int(rng.integers(8, 25)),
+                   "min_samples_leaf": int(rng.integers(5, 201)),
+                   "max_features": float(rng.uniform(.3, 1)),
+                   "max_samples": float(rng.uniform(.1, .7))}
+        elif algorithm == "xgboost":
+            yield {"learning_rate": float(rng.uniform(.01, .1)),
+                   "max_depth": int(rng.integers(3, 11)),
+                   "min_child_weight": int(rng.integers(1, 101)),
+                   "subsample": float(rng.uniform(.6, 1)),
+                   "colsample_bytree": float(rng.uniform(.6, 1)),
+                   "reg_alpha": float(np.exp(rng.uniform(np.log(.001), np.log(10)))),
+                   "reg_lambda": float(np.exp(rng.uniform(np.log(.001), np.log(10)))),
+                   "n_estimators": 1000}
+        else:
+            raise ValueError(f"Unknown algorithm: {algorithm}")
+
+
+def _truth_at_window(raw, prediction, start, end):
+    truth = raw.loc[raw.day.between(start, end), ["series_id", "day", "sale_amount"]].rename(
+        columns={"day": "target_day", "sale_amount": "target"})
+    return prediction.merge(truth, on=["series_id", "target_day"], how="inner", validate="many_to_one")
+
+
+def forecast_origin(model, raw, origin, history_col="sale_amount", include_substitution=True):
+    f = build_features(raw, origin, history_col=history_col,
+                       include_substitution=include_substitution)
+    if f.empty:
+        return f
+    output = f[["series_id", "origin_day", "horizon_day", "target_day"]].copy()
+    output["prediction"] = model.predict(f)
+    return output
+
+
+def _fold_eval(raw, cutoff, start, end, model, history_col, include_substitution):
+    # Only origins whose complete future target is in requested window;
+    # target 40..49 may be evaluated with origins 39..42, etc.
+    predictions = []
+    for origin in range(start - 1, end - 6):
+        if origin < cutoff:
+            continue
+        pred = forecast_origin(model, raw.loc[raw.day.le(origin)], origin,
+                               history_col=history_col, include_substitution=include_substitution)
+        if not pred.empty:
+            predictions.append(pred.loc[pred.target_day.between(start, end)])
+    if not predictions:
+        raise ValueError(f"No scored origins for window {start}..{end}")
+    joined = _truth_at_window(raw, pd.concat(predictions, ignore_index=True), start, end)
+    if "is_clean_day" in raw:
+        clean = raw[["series_id", "day", "is_clean_day"]].rename(columns={"day": "target_day"})
+        joined = joined.merge(clean, on=["series_id", "target_day"], how="left")
+        joined = joined.loc[joined.is_clean_day.eq(True)]
+    if joined.empty:
+        raise ValueError("No clean-day evaluation labels available")
+    return float(np.sqrt(mean_squared_error(joined.target, joined.prediction))), joined
+
+
+def run_fair_tuning(train_df: pd.DataFrame, spec: TuningSpec,
+                    history_col="sale_amount", target_col="sale_amount",
+                    clean_only=False, include_substitution=True,
+                    recovered_by_cutoff=None) -> Dict[str, Any]:
+    """Run up to 50 trials across three chronological folds; never read days >=91.
+
+    Input must contain valid daily labels through 69, but no test days.
+    The returned best parameters are selected via 1-SE simplicity rule.
+    """
+    if not 1 <= spec.max_trials <= MAX_TUNING_TRIALS:
+        raise ValueError("max_trials must be between 1 and 50")
+    if train_df.empty or train_df.day.max() > 90:
+        raise ValueError("Tuning cannot receive final test or empty data")
+    if not set(["series_id", "day", "sale_amount"]).issubset(train_df):
+        raise ValueError("Need daily training data with sale_amount")
+    if recovered_by_cutoff is not None:
+        missing = {c for c, _, _ in TUNING_FOLDS} - set(recovered_by_cutoff)
+        if missing:
+            raise ValueError(f"Missing recovered handoff cutoffs: {sorted(missing)}")
+    logs, candidates = [], []
+    for i, params in enumerate(_search_space(spec.algorithm, spec.seed, spec.max_trials)):
+        scores = []
+        for fold, (cutoff, start, end) in enumerate(TUNING_FOLDS, 1):
+            fold_data = train_df
+            if recovered_by_cutoff is not None:
+                rec = recovered_by_cutoff[cutoff]
+                if rec.day.max() > cutoff:
+                    raise ValueError("Recovery handoff contains days after its fit cutoff")
+                if not {"series_id", "day", "recovered_sales"}.issubset(rec):
+                    raise ValueError("Recovery handoff missing contract columns")
+                fold_data = train_df.merge(rec[["series_id", "day", "recovered_sales"]],
+                                           on=["series_id", "day"], how="left", validate="one_to_one")
+                if fold_data.loc[fold_data.day.le(cutoff), "recovered_sales"].isna().any():
+                    raise ValueError("Incomplete recovered daily handoff")
+                # Rolling validation origins can observe newly elapsed raw sales,
+                # but the Stage 1 model was fit only through its designated cutoff.
+                fold_data["recovered_sales"] = fold_data["recovered_sales"].fillna(fold_data.sale_amount)
+            training = build_training_examples(fold_data, cutoff, history_col=history_col,
+                                               target_col=target_col, clean_only=clean_only,
+                                               include_substitution=include_substitution)
+            if training.empty:
+                raise ValueError("No training examples")
+            assert_target_within_cutoff(training, cutoff)
+            model = Stage2Model(spec.algorithm, params, spec.seed, spec.use_log1p).fit(training)
+            score, _ = _fold_eval(fold_data, cutoff, start, end, model,
+                                  history_col, include_substitution)
+            scores.append(score)
+            logs.append({"trial": i + 1, "fold": fold, "cutoff": cutoff,
+                         "eval_start": start, "eval_end": end,
+                         "rmse": score, "algorithm": spec.algorithm,
+                         "log1p": spec.use_log1p, "parameters": str(params)})
+        candidates.append((params, float(np.mean(scores)), float(np.std(scores, ddof=1) / np.sqrt(len(scores)))))
+    best = min(candidates, key=lambda x: x[1])
+    threshold = best[1] + best[2]
+    # Complexity proxy: favor shallower / simpler models inside the 1-SE boundary.
+    def complexity(p):
+        if spec.algorithm == "ridge":
+            return -p["alpha"]
+        if spec.algorithm == "random_forest":
+            return p["max_depth"] * p["n_estimators"] / max(p["min_samples_leaf"], 1)
+        return p["max_depth"] * p["n_estimators"]
+    selected = min((c for c in candidates if c[1] <= threshold), key=lambda c: complexity(c[0]))
+    return {"algorithm": spec.algorithm, "best_params": selected[0],
+            "best_mean_rmse": best[1], "selected_mean_rmse": selected[1],
+            "one_se_threshold": threshold, "trials": pd.DataFrame(logs),
+            "n_trials": len(candidates), "seed": spec.seed}
