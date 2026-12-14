@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,8 +20,14 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 from xgboost import XGBRegressor
 
-from src.config import RECONSTRUCTION_HOURS, SEED, STAGE1_MAX_WPE_ABS
-from src.data_loader import compute_stock_availability, extract_hourly_matrix
+from src.config import ARTIFACTS_DIR, RECONSTRUCTION_HOURS, SAMPLE_SELECTION_MAX_DAY, SEED, STAGE1_MAX_WPE_ABS
+from src.data_loader import (
+    SAMPLE_SERIES_IDS_PATH,
+    compute_stock_availability,
+    extract_hourly_matrix,
+    load_train_dataset,
+    select_stratified_series_ids,
+)
 from src.metrics import mae, rmse, wpe
 from src.splits import assert_no_eval_leak
 
@@ -489,7 +497,12 @@ def _prepare_model_inputs(
     return X, fitted_dtypes
 
 
-def _build_stage1_estimator(algo: str, seed: int = SEED, n_train: int = 100000) -> object:
+def _build_stage1_estimator(
+    algo: str,
+    seed: int = SEED,
+    n_train: int = 100000,
+    n_jobs: int = 2,
+) -> object:
     """Bangun estimator masked regression MSE untuk Ridge, XGBoost, atau Random Forest."""
     num_cols = list(STAGE1_NUM_COLS)
     cat_cols = list(STAGE1_CAT_COLS)
@@ -525,7 +538,7 @@ def _build_stage1_estimator(algo: str, seed: int = SEED, n_train: int = 100000) 
             objective="reg:squarederror",
             tree_method="hist",
             enable_categorical=True,
-            n_jobs=-1,
+            n_jobs=n_jobs,
             random_state=seed,
         )
 
@@ -547,7 +560,7 @@ def _build_stage1_estimator(algo: str, seed: int = SEED, n_train: int = 100000) 
             min_samples_leaf=20,
             max_features=0.7,
             max_samples=rf_max_samples,
-            n_jobs=-1,
+            n_jobs=n_jobs,
             random_state=seed,
         )
         return Pipeline([("pre", pre), ("model", rf)])
@@ -560,6 +573,7 @@ def _fit_and_predict_masked(
     pred_hourly: pd.DataFrame,
     algo: str,
     seed: int = SEED,
+    n_jobs: int = 2,
 ) -> Tuple[object, Optional[Dict[str, pd.CategoricalDtype]], np.ndarray]:
     """Latih estimator hanya pada baris s_t == 1 (loss MSE) dan prediksi `pred_hourly`."""
     avail_mask = train_hourly["s_t"].to_numpy() == 1
@@ -570,11 +584,13 @@ def _fit_and_predict_masked(
     X_train, cat_dtypes = _prepare_model_inputs(train_avail, algo)
     y_train = train_avail["y_obs"].to_numpy(dtype=np.float32)
 
-    est = _build_stage1_estimator(algo, seed=seed, n_train=len(X_train))
+    est = _build_stage1_estimator(algo, seed=seed, n_train=len(X_train), n_jobs=n_jobs)
     est.fit(X_train, y_train)
+    del X_train, y_train
 
     X_pred, _ = _prepare_model_inputs(pred_hourly, algo, cat_dtypes=cat_dtypes)
     d_hat = np.maximum(0.0, est.predict(X_pred))
+    del X_pred
     return est, cat_dtypes, d_hat
 
 
@@ -627,6 +643,7 @@ def fit_masked_imputer(
     seed: int = SEED,
     n_crossfit_blocks: int = 4,
     precomputed_loo_mat: Optional[np.ndarray] = None,
+    n_jobs: int = 2,
 ) -> Dict[str, object]:
     """Latih masked regression (s_t == 1) <= cutoff_day dengan cross-fitted pseudo-label.
 
@@ -657,7 +674,7 @@ def fit_masked_imputer(
     )
     cap_bundle = fit_p_percentile_caps(cur_hourly, percentile=cap_percentile)
 
-    est, cat_dtypes, _ = _fit_and_predict_masked(cur_hourly, cur_hourly, algo=algo, seed=seed)
+    est, cat_dtypes, _ = _fit_and_predict_masked(cur_hourly, cur_hourly, algo=algo, seed=seed, n_jobs=n_jobs)
 
     # Pseudo-labeling dengan cross-fitting per blok hari di dalam window latih
     daily_work = None
@@ -669,18 +686,20 @@ def fit_masked_imputer(
         for _round in range(pseudo_rounds):
             oof_d_hat = np.zeros(len(cur_hourly), dtype=np.float64)
             if len(unique_blocks) <= 1:
-                _, _, oof_d_hat = _fit_and_predict_masked(cur_hourly, cur_hourly, algo=algo, seed=seed)
+                _, _, oof_d_hat = _fit_and_predict_masked(cur_hourly, cur_hourly, algo=algo, seed=seed, n_jobs=n_jobs)
             else:
                 for blk in unique_blocks:
                     in_blk = day_blocks == blk
                     train_part = cur_hourly.loc[~in_blk]
                     val_part = cur_hourly.loc[in_blk]
-                    _, _, pred_blk = _fit_and_predict_masked(train_part, val_part, algo=algo, seed=seed)
+                    _, _, pred_blk = _fit_and_predict_masked(train_part, val_part, algo=algo, seed=seed, n_jobs=n_jobs)
                     oof_d_hat[in_blk] = pred_blk
 
             daily_work, hourly_work = _reconstruct_daily_and_hourly_arrays(
                 daily_train, cur_hourly, oof_d_hat, cap_bundle
             )
+            del cur_hourly
+            gc.collect()
             cur_hourly = build_stage1_hourly_frame(
                 daily_train,
                 cutoff_day=cutoff_day,
@@ -689,8 +708,10 @@ def fit_masked_imputer(
                 hourly_sale_override=hourly_work,
                 precomputed_loo_mat=loo_cached,
             )
-            est, cat_dtypes, _ = _fit_and_predict_masked(cur_hourly, cur_hourly, algo=algo, seed=seed)
+            est, cat_dtypes, _ = _fit_and_predict_masked(cur_hourly, cur_hourly, algo=algo, seed=seed, n_jobs=n_jobs)
 
+    del cur_hourly
+    gc.collect()
     return {
         "algo": algo,
         "cutoff_day": int(cutoff_day),
@@ -799,6 +820,7 @@ def evaluate_stage1_candidates_on_synthetic(
     cap_percentiles: Sequence[float] = (99.0,),
     context_df: Optional[pd.DataFrame] = None,
     seed: int = SEED,
+    n_jobs: int = 2,
     verbose: bool = False,
 ) -> Tuple[pd.DataFrame, Dict[str, object]]:
     """Evaluasi kandidat pemulih Tahap 1 pada blok validasi synthetic censoring (menjawab RQ1)."""
@@ -820,6 +842,9 @@ def evaluate_stage1_candidates_on_synthetic(
 
     # Hitung matriks LOO sekali saja untuk dipakai ulang di seluruh kandidat
     loo_all = _compute_loo_stockout_matrix(censored_df, context_df=ctx)
+    del ctx
+    gc.collect()
+
     fit_daily_mask = (censored_df["day"] <= fit_cutoff_day).to_numpy()
     loo_fit = loo_all[fit_daily_mask]
 
@@ -829,7 +854,6 @@ def evaluate_stage1_candidates_on_synthetic(
     gt_mat = np.stack(censored_df.loc[val_daily_mask, "ground_truth_06_21"].to_numpy()).ravel()[syn_mask_mat]
 
     fit_df = censored_df.loc[fit_daily_mask].reset_index(drop=True)
-    ctx_fit = None if ctx is None else ctx.loc[ctx["day"] <= fit_cutoff_day]
 
     results: List[Stage1Result] = []
     for cap_p in cap_percentiles:
@@ -843,9 +867,9 @@ def evaluate_stage1_candidates_on_synthetic(
                     algo=algo,
                     pseudo_rounds=p_rounds,
                     cap_percentile=cap_p,
-                    context_df=ctx_fit,
                     seed=seed,
                     precomputed_loo_mat=loo_fit,
+                    n_jobs=n_jobs,
                 )
                 # Bangun fitur blok validasi dari histori tersensor (hari <= val_range[1])
                 # Model tetap 100% di-fit hanya dari <= fit_cutoff_day!
@@ -853,7 +877,6 @@ def evaluate_stage1_candidates_on_synthetic(
                     bundle,
                     censored_df,
                     cutoff_day=val_range[1],
-                    context_df=ctx,
                     use_imputed_train_lags=(p_rounds > 0),
                     precomputed_loo_mat=loo_all,
                 )
@@ -872,10 +895,6 @@ def evaluate_stage1_candidates_on_synthetic(
                         f"RMSE={score_rmse:.5f}, WPE={score_wpe*100:+.2f}%, time={elapsed:.1f}s",
                         flush=True,
                     )
-                score_rmse = rmse(gt_mat, y_rec)
-                score_wpe = wpe(gt_mat, y_rec)
-                score_mae = mae(gt_mat, y_rec)
-                elapsed = time.time() - t0
 
                 results.append(
                     Stage1Result(
@@ -889,6 +908,8 @@ def evaluate_stage1_candidates_on_synthetic(
                         train_seconds=round(elapsed, 2),
                     )
                 )
+                del bundle, pred_hourly, val_hr
+                gc.collect()
                 # Blueprint Bagian 2: berhenti jika putaran pseudo-labeling tidak membaik
                 if p_rounds > 0 and score_rmse >= prev_rmse:
                     break
@@ -984,3 +1005,174 @@ def plot_stage1_rq1_comparison(
     if not show:
         plt.close(fig)
     return fig
+
+
+def prepare_stage1_cache(
+    n_series: Optional[int] = 1500,
+    sample_ids_path: Path = SAMPLE_SERIES_IDS_PATH,
+    fit_cutoff_day: int = STAGE1_VALIDATION_SPLIT_DAY,
+    val_range: Tuple[int, int] = (56, STAGE1_MAX_DAY),
+    use_full_store_context: bool = True,
+    cache_dir: Path = ARTIFACTS_DIR / "stage1_cache",
+    seed: int = SEED,
+) -> Dict[str, object]:
+    """Siapkan cache `censored_df.parquet` & `loo_all.npy` sekali jalan agar tiap model hemat RAM."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    df69 = load_train_dataset(sample_ids_path=sample_ids_path, max_day=val_range[1])
+
+    if n_series is not None and df69["series_id"].nunique() > n_series:
+        sub_ids = select_stratified_series_ids(
+            df69, n_series=int(n_series), max_day=SAMPLE_SELECTION_MAX_DAY, seed=seed
+        )
+        df69 = df69.loc[df69["series_id"].isin(sub_ids)].sort_values(["series_id", "day"]).reset_index(drop=True)
+
+    censored_df = build_synthetic_censoring_mask(
+        df69,
+        seed=seed,
+        val_days=val_range,
+        pattern_max_day=fit_cutoff_day,
+    )
+    del df69
+    gc.collect()
+
+    if use_full_store_context:
+        ctx69 = load_train_dataset(
+            max_day=val_range[1],
+            columns=["series_id", "store_id", "first_category_id", "day", "hours_stock_status"],
+        )
+        ctx = _sync_censored_context(ctx69, censored_df)
+        del ctx69
+        gc.collect()
+    else:
+        ctx = None
+
+    loo_all = _compute_loo_stockout_matrix(censored_df, context_df=ctx)
+    del ctx
+    gc.collect()
+
+    cens_path = cache_dir / "censored_df.parquet"
+    loo_path = cache_dir / "loo_all.npy"
+    meta_path = cache_dir / "meta.json"
+
+    censored_df.to_parquet(cens_path, index=False)
+    np.save(loo_path, loo_all.astype(np.float32))
+    meta = {
+        "n_series": int(censored_df["series_id"].nunique()),
+        "n_rows": int(len(censored_df)),
+        "fit_cutoff_day": int(fit_cutoff_day),
+        "val_start": int(val_range[0]),
+        "val_end": int(val_range[1]),
+        "use_full_store_context": bool(use_full_store_context),
+        "seed": int(seed),
+    }
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return meta
+
+
+def run_stage1_candidate_step(
+    algo: str,
+    pseudo_rounds: int = 0,
+    cap_percentile: float = 99.0,
+    cache_dir: Path = ARTIFACTS_DIR / "stage1_cache",
+    results_csv: Path = ARTIFACTS_DIR / "stage1_rq1_results.csv",
+    n_jobs: int = 2,
+    force: bool = False,
+) -> Dict[str, object]:
+    """Jalankan tepat 1 kandidat (algo, pseudo_rounds, cap_percentile) dari cache dan simpan ke CSV."""
+    if not force and results_csv.exists():
+        existing = pd.read_csv(results_csv)
+        dup = existing.loc[
+            (existing["algo"] == algo)
+            & (existing["pseudo_rounds"] == int(pseudo_rounds))
+            & (np.isclose(existing["cap_percentile"], float(cap_percentile)))
+        ]
+        if not dup.empty:
+            row = dup.iloc[0].to_dict()
+            print(f"[SKIP] {algo} r={pseudo_rounds} P{cap_percentile:g} sudah ada di {results_csv.name}", flush=True)
+            return row
+
+    meta = json.loads((cache_dir / "meta.json").read_text(encoding="utf-8"))
+    fit_cutoff_day = int(meta["fit_cutoff_day"])
+    val_range = (int(meta["val_start"]), int(meta["val_end"]))
+    seed = int(meta["seed"])
+
+    censored_df = pd.read_parquet(cache_dir / "censored_df.parquet")
+    loo_all = np.load(cache_dir / "loo_all.npy")
+
+    fit_daily_mask = (censored_df["day"] <= fit_cutoff_day).to_numpy()
+    loo_fit = loo_all[fit_daily_mask]
+    fit_df = censored_df.loc[fit_daily_mask].reset_index(drop=True)
+
+    val_daily_mask = (censored_df["day"] >= val_range[0]) & (censored_df["day"] <= val_range[1])
+    syn_mask_mat = np.stack(censored_df.loc[val_daily_mask, "synthetic_mask_06_21"].to_numpy()).ravel() == 1
+    gt_mat = np.stack(censored_df.loc[val_daily_mask, "ground_truth_06_21"].to_numpy()).ravel()[syn_mask_mat]
+
+    t0 = time.time()
+    bundle = fit_masked_imputer(
+        fit_df,
+        cutoff_day=fit_cutoff_day,
+        algo=algo,
+        pseudo_rounds=pseudo_rounds,
+        cap_percentile=cap_percentile,
+        seed=seed,
+        precomputed_loo_mat=loo_fit,
+        n_jobs=n_jobs,
+    )
+    _, pred_hourly = predict_and_reconstruct_dataset(
+        bundle,
+        censored_df,
+        cutoff_day=val_range[1],
+        use_imputed_train_lags=(pseudo_rounds > 0),
+        precomputed_loo_mat=loo_all,
+    )
+    val_hr = pred_hourly.loc[(pred_hourly["day"] >= val_range[0]) & (pred_hourly["day"] <= val_range[1])]
+    y_rec = val_hr["d_recovered"].to_numpy(dtype=float)[syn_mask_mat]
+    elapsed = time.time() - t0
+
+    res = Stage1Result(
+        model_name=algo,
+        rmse=rmse(gt_mat, y_rec),
+        wpe=wpe(gt_mat, y_rec),
+        mae=mae(gt_mat, y_rec),
+        cap_percentile=float(cap_percentile),
+        pseudo_rounds=int(pseudo_rounds),
+        n_masked_hours=int(np.sum(syn_mask_mat)),
+        train_seconds=round(elapsed, 2),
+    )
+    row = {
+        "algo": res.model_name,
+        "pseudo_rounds": res.pseudo_rounds,
+        "cap_percentile": res.cap_percentile,
+        "rmse": res.rmse,
+        "mae": res.mae,
+        "wpe": res.wpe,
+        "abs_wpe": abs(res.wpe),
+        "passes_wpe_guard": res.passes_wpe_guard,
+        "n_masked_hours": res.n_masked_hours,
+        "train_seconds": res.train_seconds,
+    }
+
+    results_csv.parent.mkdir(parents=True, exist_ok=True)
+    if results_csv.exists():
+        cur = pd.read_csv(results_csv)
+        cur = cur.loc[
+            ~(
+                (cur["algo"] == algo)
+                & (cur["pseudo_rounds"] == int(pseudo_rounds))
+                & (np.isclose(cur["cap_percentile"], float(cap_percentile)))
+            )
+        ]
+        out_df = pd.concat([cur, pd.DataFrame([row])], ignore_index=True)
+    else:
+        out_df = pd.DataFrame([row])
+
+    out_df = out_df.sort_values(["passes_wpe_guard", "rmse"], ascending=[False, True]).reset_index(drop=True)
+    out_df.to_csv(results_csv, index=False)
+    print(
+        f"[DONE] algo={algo:13s} rounds={pseudo_rounds} P{cap_percentile:g} -> "
+        f"RMSE={res.rmse:.5f}, WPE={res.wpe*100:+.2f}%, time={elapsed:.1f}s",
+        flush=True,
+    )
+    del bundle, pred_hourly, val_hr, censored_df, loo_all
+    gc.collect()
+    return row

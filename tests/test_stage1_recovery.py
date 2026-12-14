@@ -1,6 +1,8 @@
 """Unit test kontrak Tahap 1: Synthetic censoring, LOO substitution & masked regression (Owner: Bimas)."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -13,6 +15,7 @@ from src.recovery import (
     fit_masked_imputer,
     fit_p_percentile_caps,
     predict_and_reconstruct_dataset,
+    run_stage1_candidate_step,
 )
 
 
@@ -163,6 +166,31 @@ class TestStage1Recovery(unittest.TestCase):
         r_bad = Stage1Result("ridge", rmse=0.1, wpe=-0.05)
         self.assertTrue(r_ok.passes_wpe_guard)
         self.assertFalse(r_bad.passes_wpe_guard)
+
+    def test_chunked_cache_and_candidate_step(self):
+        import json
+        from src.recovery import _compute_loo_stockout_matrix
+
+        df = _make_hourly_panel(n_series=4, n_days=30, seed=55)
+        cens = build_synthetic_censoring_mask(df, seed=42, val_days=(21, 30), pattern_max_day=20)
+        loo = _compute_loo_stockout_matrix(cens)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_dir = Path(tmpdir) / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cens.to_parquet(cache_dir / "censored_df.parquet", index=False)
+            np.save(cache_dir / "loo_all.npy", loo.astype(np.float32))
+            (cache_dir / "meta.json").write_text(
+                json.dumps({"fit_cutoff_day": 20, "val_start": 21, "val_end": 30, "seed": 42}),
+                encoding="utf-8",
+            )
+            results_csv = Path(tmpdir) / "results.csv"
+            row = run_stage1_candidate_step("ridge", pseudo_rounds=0, cache_dir=cache_dir, results_csv=results_csv)
+            self.assertEqual(row["algo"], "ridge")
+            self.assertTrue(results_csv.exists())
+            # Jalankan ulang -> skip otomatis tanpa duplikasi baris
+            _ = run_stage1_candidate_step("ridge", pseudo_rounds=0, cache_dir=cache_dir, results_csv=results_csv)
+            self.assertEqual(len(pd.read_csv(results_csv)), 1)
 
 
 if __name__ == "__main__":
