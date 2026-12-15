@@ -26,6 +26,8 @@ artifacts/*
 !artifacts/.gitkeep
 *.parquet
 *.csv
+!examples/*.parquet
+!examples/*.csv
 *.joblib
 *.pkl
 *.bin
