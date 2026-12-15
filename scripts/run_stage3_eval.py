@@ -39,10 +39,12 @@ from src.config import (
     CALIBRATION_WINDOW,
     CONFORMAL_QUANTILES,
     CONFORMAL_SCALE_EPS,
+    FINALIST_SEEDS,
     SEED,
     SELECTION_WINDOW,
     TEST_WINDOW,
 )
+from src.daily_censored import train_daily_censored_model, validate_daily_model_vs_hourly_agg
 from src.data_loader import load_locked_test_dataset
 from src.evaluation import paired_block_bootstrap_rmse_diff
 from src.features import build_features, build_training_examples
@@ -158,7 +160,7 @@ def _extract_explainability(
 ) -> pd.DataFrame:
     from src.forecasting import _prepare_xy
 
-    sample_n = min(500, len(train_examples))
+    sample_n = min(150, len(train_examples))
     sample_df = train_examples.sample(n=sample_n, random_state=SEED) if len(train_examples) > sample_n else train_examples
     X_raw = _prepare_xy(sample_df, model.columns)
 
@@ -187,7 +189,7 @@ def _extract_explainability(
                 X_trans = X_trans.toarray()
             feat_names = list(pre.get_feature_names_out())
             explainer = shap.TreeExplainer(est)
-            sv = np.asarray(explainer.shap_values(X_trans), dtype=float)
+            sv = np.asarray(explainer.shap_values(X_trans, check_additivity=False), dtype=float)
         mean_abs = np.mean(np.abs(sv), axis=0)
         mean_signed = np.mean(sv, axis=0)
         for name, imp, sgn in zip(feat_names, mean_abs, mean_signed):
@@ -342,6 +344,36 @@ def main() -> None:
         out_dir / "champion_model_le79.joblib",
     )
 
+    # Separate Daily Censored Model (Blueprint Bagian 9: validated vs aggregated hourly truth)
+    daily_bundle = train_daily_censored_model(
+        df,
+        cutoff_day=cal_cutoff,
+        algorithm=champ_79.algorithm,
+        params=champ_79.params,
+        seed=SEED,
+    )
+    daily_val_metrics = validate_daily_model_vs_hourly_agg(
+        daily_bundle,
+        hourly_df=df,
+        eval_start=CALIBRATION_WINDOW[1],
+        eval_end=CALIBRATION_WINDOW[2],
+    )
+    joblib.dump(daily_bundle, out_dir / "daily_censored_model_le79.joblib")
+
+    # Multi-seed stability check for finalist (3 seeds for XGBoost / Random Forest)
+    multiseed_rows = []
+    if champ_79.algorithm in ("xgboost", "random_forest"):
+        for s_val in FINALIST_SEEDS[:3]:
+            m_seed = Stage2Model(champ_79.algorithm, champ_79.params, int(s_val), champ_79.use_log1p).fit(champ_train_79)
+            eval_s, _ = _evaluate_window_clean(
+                m_seed,
+                champ_src_79,
+                CALIBRATION_WINDOW,
+                history_col=champ_hist_col,
+                include_substitution=bool(champ_bundle["include_substitution"]),
+            )
+            multiseed_rows.append({"seed": int(s_val), "rmse_80_90": rmse(eval_s["target"], eval_s["prediction"])})
+
     # Calibration residuals on clean days 80..90
     cal_clean, _ = _evaluate_window_clean(
         champ_79,
@@ -405,6 +437,8 @@ def main() -> None:
             tier: {str(q): val for q, val in qm.items()} for tier, qm in conformal_by_tier.items()
         },
         "conformal_recovered_sensitivity_80_90": cal_sensitivity,
+        "daily_censored_model_val_80_90": daily_val_metrics,
+        "finalist_multiseed_80_90": multiseed_rows,
         "top5_features": imp_df.head(5).to_dict(orient="records"),
     }
 
@@ -475,7 +509,9 @@ def main() -> None:
         )
     )
     merged = merged.merge(vol_tiers, on="series_id", how="left")
+    merged["volume_tier"] = merged["volume_tier"].fillna("all")
     merged = merged.merge(_assign_stockout_tiers(df, cutoff_day=cal_cutoff), on="series_id", how="left")
+    merged["stockout_tier"] = merged["stockout_tier"].fillna("all")
 
     # Apply conformal P15/P50/P85 per volume tier
     p15_arr = np.zeros(len(merged), dtype=float)

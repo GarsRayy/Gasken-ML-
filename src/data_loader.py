@@ -45,7 +45,11 @@ def _ensure_hf_hub_env() -> None:
 
 
 def _resolve_hf_dataset_file(filename: str) -> str:
-    """Ambil path file HuggingFace dari cache lokal dulu; unduh hanya jika belum ada."""
+    """Ambil path file lokal (`data/raw/` atau cache HF) dulu; unduh hanya jika belum ada."""
+    local_raw = DATA_DIR / "raw" / Path(filename).name
+    if local_raw.exists() and local_raw.stat().st_size > 0:
+        return str(local_raw)
+
     _ensure_hf_hub_env()
     from huggingface_hub import hf_hub_download
 

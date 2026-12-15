@@ -60,8 +60,25 @@ def main():
         history_col = target_col = "sale_amount"
     clean_only = args.mode == "clean"
     substitution = args.mode != "two_stage_no_substitution"
+
+    selection_cutoff = 69
+    select_source = df
+    if rec is not None:
+        handoff = rec[selection_cutoff][["series_id", "day", "recovered_sales"]]
+        select_source = df.merge(handoff, on=["series_id", "day"], how="left", validate="one_to_one")
+        select_source["recovered_sales"] = select_source.recovered_sales.fillna(select_source.sale_amount)
+    selection_training = build_training_examples(
+        select_source,
+        selection_cutoff,
+        history_col=history_col,
+        target_col=target_col,
+        clean_only=clean_only,
+        include_substitution=substitution,
+    )
+
     summary = []
     for algo in args.algorithms:
+        print(f"[Stage2] mode={args.mode} algo={algo} trials={args.trials} ...", flush=True)
         start = time.perf_counter()
         spec = TuningSpec(algo, max_trials=args.trials, seed=SEED, use_log1p=args.log1p)
         result = run_fair_tuning(df, spec, history_col=history_col,
@@ -70,16 +87,7 @@ def main():
         suffix = f"{args.mode}_{algo}{'_log1p' if args.log1p else ''}"
         result["trials"].to_csv(out / f"tuning_trials_{suffix}.csv", index=False)
         # Stage 2 model: fixed fit <=69 for 70..79; this is a candidate, not champion.
-        selection_cutoff = 69
-        select_source = df
-        if rec is not None:
-            handoff = rec[selection_cutoff][["series_id", "day", "recovered_sales"]]
-            select_source = df.merge(handoff, on=["series_id", "day"], how="left", validate="one_to_one")
-            select_source["recovered_sales"] = select_source.recovered_sales.fillna(select_source.sale_amount)
-        training = build_training_examples(select_source, selection_cutoff,
-                                           history_col=history_col, target_col=target_col,
-                                           clean_only=clean_only, include_substitution=substitution)
-        model = Stage2Model(algo, result["best_params"], SEED, args.log1p).fit(training)
+        model = Stage2Model(algo, result["best_params"], SEED, args.log1p).fit(selection_training)
         joblib.dump({"model": model, "mode": args.mode, "fit_cutoff": selection_cutoff,
                      "history_col": history_col, "include_substitution": substitution},
                     out / f"candidate_{suffix}.joblib")
@@ -92,6 +100,7 @@ def main():
         if preds:
             pd.concat(preds, ignore_index=True).to_csv(out / f"selection_predictions_{suffix}.csv", index=False)
         elapsed = time.perf_counter() - start
+        print(f"[Stage2] DONE mode={args.mode} algo={algo} rmse={result['selected_mean_rmse']:.5f} time={elapsed:.1f}s", flush=True)
         summary.append({"algorithm": algo, "mode": args.mode, "mean_rmse": result["best_mean_rmse"],
                         "selected_mean_rmse": result["selected_mean_rmse"],
                         "n_trials": result["n_trials"], "elapsed_seconds": elapsed,

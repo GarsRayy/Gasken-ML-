@@ -64,66 +64,124 @@ def build_features(raw: pd.DataFrame, cutoff: int,
     if hist.empty:
         return pd.DataFrame()
     hist = hist.sort_values(["series_id", "day"])
-    at_origin = hist.loc[hist.day.eq(cutoff)].copy()
+    at_origin = hist.loc[hist.day.eq(cutoff)].sort_values("series_id").reset_index(drop=True)
     if at_origin.empty:
         return pd.DataFrame()
-    records = []
-    series_groups = {sid: group.set_index("day") for sid, group in hist.groupby("series_id", sort=False)}
-    # Build a fixed calendar indexed by actual day, so a missing date does not turn
-    # 'lag_1' into the previous *observed* row rather than T-1.
-    for _, origin in at_origin.iterrows():
-        sid = origin.series_id
-        past = series_groups[sid]
-        series = pd.to_numeric(past[history_col], errors="coerce").reindex(
-            range(max(1, cutoff - max_lag + 1), cutoff + 1))
-        series = series.clip(lower=0)
-        history = series.to_numpy(dtype=float)
-        safe = history[np.isfinite(history)]
-        feats = {"series_id": sid, "origin_day": cutoff,
-                 "history_count": int(len(safe)),
-                 "history_mean": float(safe.mean()) if len(safe) else np.nan,
-                 "history_std": float(safe.std()) if len(safe) else np.nan,
-                 "history_nonzero_share": float(np.mean(safe > 0)) if len(safe) else np.nan}
-        for lag in (1, 2, 3, 7, 14):
-            if lag <= max_lag:
-                feats[f"lag_{lag}"] = float(series.get(cutoff - lag + 1, np.nan))
-        for n in (3, 7, 14):
-            if n <= max_lag:
-                vals = series.reindex(range(cutoff - n + 1, cutoff + 1)).to_numpy(dtype=float)
-                feats[f"roll_mean_{n}"] = float(np.nanmean(vals)) if np.isfinite(vals).any() else np.nan
-                feats[f"roll_std_{n}"] = float(np.nanstd(vals)) if np.isfinite(vals).any() else np.nan
-        for name in CATEGORICAL_FEATURES:
-            if name in at_origin:
-                feats[name] = (str(int(origin[name])) if pd.notna(origin[name]) and isinstance(origin[name], (int, float, np.integer, np.floating)) and float(origin[name]).is_integer() else (str(origin[name]) if pd.notna(origin[name]) else "missing"))
-        # Origin-known stockout profile, no same-day target leakage.
-        if include_substitution:
-            if "stock_hour6_22_cnt" in past:
-                stock = pd.to_numeric(past["stock_hour6_22_cnt"], errors="coerce").reindex(
-                    range(max(1, cutoff - 6), cutoff + 1))
-                feats["historical_stockout_mean_7"] = float(stock.mean())
+
+    origin_sids = at_origin["series_id"].to_numpy()
+    n_series = len(origin_sids)
+    start_day = max(1, cutoff - max_lag + 1)
+    win_len = cutoff - start_day + 1
+
+    # Map history rows within [start_day, cutoff] for origin series into a dense (n_series, win_len) array
+    hist_win = hist.loc[(hist["day"] >= start_day) & (hist["series_id"].isin(origin_sids))].copy()
+    sid_idx = np.searchsorted(origin_sids, hist_win["series_id"].to_numpy())
+    day_idx = hist_win["day"].to_numpy(dtype=int) - start_day
+
+    mat = np.full((n_series, win_len), np.nan, dtype=float)
+    vals_num = pd.to_numeric(hist_win[history_col], errors="coerce").to_numpy(dtype=float)
+    vals_num = np.where(np.isfinite(vals_num), np.clip(vals_num, 0.0, None), np.nan)
+    mat[sid_idx, day_idx] = vals_num
+
+    finite_mask = np.isfinite(mat)
+    hist_count = finite_mask.sum(axis=1).astype(int)
+    any_finite = hist_count > 0
+    hist_mean = np.full(n_series, np.nan, dtype=float)
+    hist_std = np.full(n_series, np.nan, dtype=float)
+    hist_nz = np.full(n_series, np.nan, dtype=float)
+    if np.any(any_finite):
+        sub_m = mat[any_finite]
+        hist_mean[any_finite] = np.nanmean(sub_m, axis=1)
+        hist_std[any_finite] = np.nanstd(sub_m, axis=1)
+        with np.errstate(invalid="ignore"):
+            nz_sum = np.nansum(sub_m > 0, axis=1)
+        hist_nz[any_finite] = nz_sum / hist_count[any_finite]
+
+    base_data = {
+        "series_id": origin_sids,
+        "origin_day": np.full(n_series, cutoff, dtype=int),
+        "history_count": hist_count,
+        "history_mean": hist_mean,
+        "history_std": hist_std,
+        "history_nonzero_share": hist_nz,
+    }
+    for lag in (1, 2, 3, 7, 14):
+        if lag <= max_lag:
+            target_d = cutoff - lag + 1
+            if start_day <= target_d <= cutoff:
+                base_data[f"lag_{lag}"] = mat[:, target_d - start_day]
             else:
-                feats["historical_stockout_mean_7"] = np.nan
-        for h in range(1, lead_time_days + 1):
-            target_day = cutoff + h
-            row = dict(feats)
-            row["horizon_day"] = h
-            row["target_day"] = target_day
-            # day_of_week: anchor from source at T; no future rows are accessed.
-            if "day_of_week" in origin and pd.notna(origin["day_of_week"]):
-                dow = (int(origin["day_of_week"]) + h) % 7
-            else:
-                dow = (target_day - 1) % 7
-            row["day_of_week"] = dow
-            row["is_weekend"] = int(dow in (5, 6))
-            # Only explicit pre-declared origin-known future plans are usable.
-            for col in future_known_cols:
-                if col in ("day_of_week", "is_holiday"):
-                    continue
-                row[col] = origin[col] if col in origin and pd.notna(origin[col]) else np.nan
-            # Holidays in T+h cannot be read ex post; only origin-known plan fields.
-            row["is_holiday"] = np.nan
-            records.append(row)
-    result = pd.DataFrame.from_records(records)
+                base_data[f"lag_{lag}"] = np.full(n_series, np.nan, dtype=float)
+
+    for n in (3, 7, 14):
+        if n <= max_lag:
+            r_start = max(start_day, cutoff - n + 1)
+            slice_m = mat[:, (r_start - start_day):]
+            has_val = np.isfinite(slice_m).any(axis=1)
+            rm = np.full(n_series, np.nan, dtype=float)
+            rs = np.full(n_series, np.nan, dtype=float)
+            if np.any(has_val):
+                rm[has_val] = np.nanmean(slice_m[has_val], axis=1)
+                rs[has_val] = np.nanstd(slice_m[has_val], axis=1)
+            base_data[f"roll_mean_{n}"] = rm
+            base_data[f"roll_std_{n}"] = rs
+
+    for name in CATEGORICAL_FEATURES:
+        if name in at_origin.columns:
+            col_vals = []
+            for v in at_origin[name].tolist():
+                if pd.notna(v) and isinstance(v, (int, float, np.integer, np.floating)) and float(v).is_integer():
+                    col_vals.append(str(int(v)))
+                elif pd.notna(v):
+                    col_vals.append(str(v))
+                else:
+                    col_vals.append("missing")
+            base_data[name] = col_vals
+
+    if include_substitution:
+        if "stock_hour6_22_cnt" in hist_win.columns:
+            so_start = max(1, cutoff - 6)
+            so_len = cutoff - so_start + 1
+            so_mat = np.full((n_series, so_len), np.nan, dtype=float)
+            so_mask = hist_win["day"].to_numpy(dtype=int) >= so_start
+            if np.any(so_mask):
+                so_vals = pd.to_numeric(hist_win.loc[so_mask, "stock_hour6_22_cnt"], errors="coerce").to_numpy(dtype=float)
+                so_mat[sid_idx[so_mask], hist_win.loc[so_mask, "day"].to_numpy(dtype=int) - so_start] = so_vals
+            has_so = np.isfinite(so_mat).any(axis=1)
+            so_mean = np.full(n_series, np.nan, dtype=float)
+            if np.any(has_so):
+                so_mean[has_so] = np.nanmean(so_mat[has_so], axis=1)
+            base_data["historical_stockout_mean_7"] = so_mean
+        else:
+            base_data["historical_stockout_mean_7"] = np.full(n_series, np.nan, dtype=float)
+
+    base_df = pd.DataFrame(base_data)
+    if "day_of_week" in at_origin.columns:
+        origin_dow = pd.to_numeric(at_origin["day_of_week"], errors="coerce").to_numpy()
+    else:
+        origin_dow = np.full(n_series, np.nan, dtype=float)
+
+    extra_future_cols = [c for c in future_known_cols if c not in ("day_of_week", "is_holiday")]
+    for col in extra_future_cols:
+        if col in at_origin.columns:
+            base_df[col] = at_origin[col].to_numpy()
+        else:
+            base_df[col] = np.nan
+
+    horizon_frames = []
+    for h in range(1, lead_time_days + 1):
+        target_day = cutoff + h
+        h_df = base_df.copy()
+        h_df["horizon_day"] = h
+        h_df["target_day"] = target_day
+        default_dow = (target_day - 1) % 7
+        dow_arr = np.where(np.isfinite(origin_dow), (np.nan_to_num(origin_dow, nan=0).astype(int) + h) % 7, default_dow)
+        h_df["day_of_week"] = dow_arr.astype(int)
+        h_df["is_weekend"] = np.isin(dow_arr, (5, 6)).astype(int)
+        h_df["is_holiday"] = np.nan
+        horizon_frames.append(h_df)
+
+    result = pd.concat(horizon_frames, ignore_index=True)
     assert not (FORBIDDEN & set(result.columns)), "Future-unknown or target field in feature frame"
     return result.sort_values(["series_id", "horizon_day"]).reset_index(drop=True)
 
