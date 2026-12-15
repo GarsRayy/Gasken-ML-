@@ -18,7 +18,6 @@ from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
-from xgboost import XGBRegressor
 
 from src.config import ARTIFACTS_DIR, RECONSTRUCTION_HOURS, SAMPLE_SELECTION_MAX_DAY, SEED, STAGE1_MAX_WPE_ABS
 from src.data_loader import (
@@ -526,6 +525,8 @@ def _build_stage1_estimator(
         )
 
     if algo == "xgboost":
+        from xgboost import XGBRegressor
+
         return XGBRegressor(
             n_estimators=350,
             learning_rate=0.06,
@@ -1176,3 +1177,46 @@ def run_stage1_candidate_step(
     del bundle, pred_hourly, val_hr, censored_df, loo_all
     gc.collect()
     return row
+
+
+def export_recovered_daily_handoff(
+    imputer_bundle: Dict[str, object],
+    daily_df: pd.DataFrame,
+    cutoff_day: int,
+    output_path: Optional[str | Path] = None,
+    context_df: Optional[pd.DataFrame] = None,
+    use_imputed_train_lags: bool = True,
+    precomputed_loo_mat: Optional[np.ndarray] = None,
+) -> pd.DataFrame:
+    """Ekspor artefak harian Stage 1 sesuai kontrak handoff ke Stage 2."""
+    out_daily, _ = predict_and_reconstruct_dataset(
+        imputer_bundle=imputer_bundle,
+        daily_df=daily_df,
+        cutoff_day=cutoff_day,
+        context_df=context_df,
+        use_imputed_train_lags=use_imputed_train_lags,
+        precomputed_loo_mat=precomputed_loo_mat,
+    )
+    stockout_hours = out_daily["stock_hour6_22_cnt"].astype(int)
+    is_clean = (
+        out_daily["is_clean_day"].astype(bool)
+        if "is_clean_day" in out_daily.columns
+        else stockout_hours.eq(0)
+    )
+    handoff = pd.DataFrame(
+        {
+            "series_id": out_daily["series_id"],
+            "day": out_daily["day"].astype(int),
+            "observed_sales": out_daily["sale_amount"].astype(np.float64),
+            "recovered_sales": out_daily["sale_amount_recovered"].astype(np.float64),
+            "stockout_hours": stockout_hours,
+            "is_clean_day": is_clean,
+            "recovery_algorithm": str(imputer_bundle["algo"]),
+            "fit_cutoff_day": int(cutoff_day),
+        }
+    )
+    if output_path is not None:
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handoff.to_parquet(target, index=False)
+    return handoff

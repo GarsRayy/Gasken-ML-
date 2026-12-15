@@ -31,6 +31,9 @@ def test_no_future_leak(
     pd.testing.assert_frame_equal(feat_raw, feat_altered, check_dtype=False)
 
 
+test_no_future_leak.__test__ = False
+
+
 def assert_target_within_cutoff(
     df: pd.DataFrame,
     cutoff: int,

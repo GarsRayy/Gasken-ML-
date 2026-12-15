@@ -1,5 +1,6 @@
-"""Unit test kontrak Tahap 1: Synthetic censoring, LOO substitution & masked regression (Owner: Bimas)."""
+"""Unit test kontrak Tahap 1: Synthetic censoring, LOO substitution, masked regression & handoff (Owner: Bimas)."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,11 +10,12 @@ import pandas as pd
 
 from src.recovery import (
     Stage1Result,
+    _compute_loo_stockout_matrix,
     build_stage1_hourly_frame,
     build_synthetic_censoring_mask,
     evaluate_stage1_candidates_on_synthetic,
+    export_recovered_daily_handoff,
     fit_masked_imputer,
-    fit_p_percentile_caps,
     predict_and_reconstruct_dataset,
     run_stage1_candidate_step,
 )
@@ -31,10 +33,8 @@ def _make_hourly_panel(n_series: int = 4, n_days: int = 30, seed: int = 42) -> p
             dow = d % 7
             hs = np.zeros(24, dtype=float)
             hss = np.zeros(24, dtype=int)
-            # Berikan pola penjualan jelas di jam 06..21
             for hr in range(6, 22):
                 hs[hr] = round(0.2 + 0.05 * (hr - 6) + 0.1 * i + float(rng.uniform(0.0, 0.15)), 4)
-            # Buat beberapa hari mengalami stockout nyata
             if d % 5 == 0:
                 hss[14:19] = 1
                 hs[14:19] = 0.0
@@ -75,7 +75,6 @@ class TestStage1Recovery(unittest.TestCase):
         masked_rows = censored.loc[censored["has_synthetic_mask"]]
         self.assertGreater(len(masked_rows), 0)
 
-        # Pastikan nilai yang di-mask hilang dari hours_sale, sale_amount, dan stock_hour6_22_cnt
         for row in masked_rows.itertuples(index=False):
             m = np.asarray(row.synthetic_mask_06_21) == 1
             hs_win = np.asarray(row.hours_sale)[6:22]
@@ -85,7 +84,6 @@ class TestStage1Recovery(unittest.TestCase):
             self.assertFalse(row.is_clean_day)
             self.assertAlmostEqual(row.sale_amount, float(np.sum(row.hours_sale)), places=5)
 
-        # Pastikan lag pada hari berikutnya (d+1) membaca sale_amount tersensor, bukan ground truth
         hr_frame = build_stage1_hourly_frame(censored, cutoff_day=30)
         sample_row = masked_rows.iloc[0]
         next_day_hr = hr_frame.loc[
@@ -98,7 +96,6 @@ class TestStage1Recovery(unittest.TestCase):
 
     def test_loo_category_stockout_excludes_self_sku(self):
         df = _make_hourly_panel(n_series=4, n_days=10, seed=11)
-        # Fokus pada store 1 yang punya 2 SKU di kategori yang sama (series 10010 & 10011)
         hr_orig = build_stage1_hourly_frame(df, cutoff_day=10)
 
         altered = df.copy()
@@ -111,12 +108,10 @@ class TestStage1Recovery(unittest.TestCase):
 
         hr_alt = build_stage1_hourly_frame(altered, cutoff_day=10)
 
-        # LOO rate milik SKU 10010 sendiri di hari 3 jam 6 TIDAK boleh berubah
         self_orig = hr_orig.loc[(hr_orig["series_id"] == 10010) & (hr_orig["day"] == 3) & (hr_orig["hour"] == 6), "loo_cat_stockout_rate"].iloc[0]
         self_alt = hr_alt.loc[(hr_alt["series_id"] == 10010) & (hr_alt["day"] == 3) & (hr_alt["hour"] == 6), "loo_cat_stockout_rate"].iloc[0]
         self.assertAlmostEqual(float(self_orig), float(self_alt), places=6)
 
-        # LOO rate milik SKU 10011 (toko & kategori sama) di hari 3 jam 6 HARUS berubah
         peer_orig = hr_orig.loc[(hr_orig["series_id"] == 10011) & (hr_orig["day"] == 3) & (hr_orig["hour"] == 6), "loo_cat_stockout_rate"].iloc[0]
         peer_alt = hr_alt.loc[(hr_alt["series_id"] == 10011) & (hr_alt["day"] == 3) & (hr_alt["hour"] == 6), "loo_cat_stockout_rate"].iloc[0]
         self.assertNotAlmostEqual(float(peer_orig), float(peer_alt), places=4)
@@ -161,16 +156,12 @@ class TestStage1Recovery(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(table["rmse"])))
         self.assertTrue(np.all(np.isfinite(table["wpe"])))
 
-        # Pastikan Stage1Result guard bekerja
         r_ok = Stage1Result("xgboost", rmse=0.1, wpe=0.02)
         r_bad = Stage1Result("ridge", rmse=0.1, wpe=-0.05)
         self.assertTrue(r_ok.passes_wpe_guard)
         self.assertFalse(r_bad.passes_wpe_guard)
 
     def test_chunked_cache_and_candidate_step(self):
-        import json
-        from src.recovery import _compute_loo_stockout_matrix
-
         df = _make_hourly_panel(n_series=4, n_days=30, seed=55)
         cens = build_synthetic_censoring_mask(df, seed=42, val_days=(21, 30), pattern_max_day=20)
         loo = _compute_loo_stockout_matrix(cens)
@@ -188,9 +179,31 @@ class TestStage1Recovery(unittest.TestCase):
             row = run_stage1_candidate_step("ridge", pseudo_rounds=0, cache_dir=cache_dir, results_csv=results_csv)
             self.assertEqual(row["algo"], "ridge")
             self.assertTrue(results_csv.exists())
-            # Jalankan ulang -> skip otomatis tanpa duplikasi baris
             _ = run_stage1_candidate_step("ridge", pseudo_rounds=0, cache_dir=cache_dir, results_csv=results_csv)
             self.assertEqual(len(pd.read_csv(results_csv)), 1)
+
+    def test_export_recovered_daily_handoff_contract(self):
+        df = _make_hourly_panel(n_series=4, n_days=25, seed=61)
+        bundle = fit_masked_imputer(df, cutoff_day=20, algo="ridge", pseudo_rounds=0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "recovered_daily_cutoff_20.parquet"
+            handoff = export_recovered_daily_handoff(
+                bundle, df, cutoff_day=20, output_path=out_path, use_imputed_train_lags=False
+            )
+            self.assertTrue(out_path.exists())
+            expected_cols = [
+                "series_id",
+                "day",
+                "observed_sales",
+                "recovered_sales",
+                "stockout_hours",
+                "is_clean_day",
+                "recovery_algorithm",
+                "fit_cutoff_day",
+            ]
+            self.assertEqual(list(handoff.columns), expected_cols)
+            self.assertEqual(int(handoff["day"].max()), 20)
+            self.assertTrue(np.all(handoff["recovered_sales"] >= handoff["observed_sales"] - 1e-6))
 
 
 if __name__ == "__main__":
